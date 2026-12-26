@@ -9,5 +9,9 @@ class SFAPIConnectionError(TemporaryFailure):
     pass
 
 
+class SFAPIServerError(TemporaryFailure):
+    pass
+
+
 class InvalidSTACException(Exception):
     pass
