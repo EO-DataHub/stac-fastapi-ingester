@@ -7,7 +7,7 @@ import pytest
 import requests
 from requests import Response
 
-from stac_fastapi_ingester.errors import InvalidSTACException, SFAPIConnectionError
+from stac_fastapi_ingester.errors import InvalidSTACException, SFAPIConnectionError, SFAPIServerError
 from stac_fastapi_ingester.handle_changes import (
     create_or_update_entry,
     delete_entry,
@@ -366,3 +366,71 @@ def test_handle_access_policy(mock_update_entry_access_policy):
     assert calls[1][1][0] == api_url
     assert calls[1][1][1] == policy_1
     assert calls[1][1][2] == workspace
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 503])
+def test_create_or_update_entry_server_error_on_update(status_code, requests_mock):
+    """
+    Test that a rejected update raises a temporary error.
+    """
+    requests_mock.put("https://test-url/api/test/path", status_code=status_code)
+
+    with pytest.raises(SFAPIServerError):
+        create_or_update_entry(
+            "https://test-url/api", {"type": "Feature", "id": "item"}, "test-workspace", "test/path"
+        )
+
+
+def test_create_or_update_entry_server_error_on_create(requests_mock):
+    """
+    Test that a rejected create raises a temporary error.
+    """
+    requests_mock.put("https://test-url/api/test/path", status_code=404)
+    requests_mock.post("https://test-url/api/test", status_code=500)
+
+    with pytest.raises(SFAPIServerError):
+        create_or_update_entry(
+            "https://test-url/api", {"type": "Feature", "id": "item"}, "test-workspace", "test/path"
+        )
+
+
+@pytest.mark.parametrize("status_code", [429, 500])
+def test_delete_entry_server_error(status_code, requests_mock):
+    """
+    Test that a rejected delete raises a temporary error.
+    """
+    requests_mock.delete("https://test-url/api/test/path", status_code=status_code)
+
+    with pytest.raises(SFAPIServerError):
+        delete_entry("https://test-url/api", "test-workspace", "test/path")
+
+
+def test_handle_access_policy_server_error(requests_mock):
+    """
+    Test that a rejected policy raises a temporary error after the other policies are updated.
+    """
+    failing = requests_mock.put("https://test-url/api/parent/access-policy", status_code=500)
+    working = requests_mock.put("https://test-url/api/parent/child/access-policy", status_code=204)
+    data = {
+        "policies": [
+            {"path": "parent", "access": {"public": True}},
+            {"path": "parent/child", "access": {"public": True}},
+        ]
+    }
+
+    with pytest.raises(SFAPIServerError):
+        handle_access_policy("https://test-url/api", data, "test-workspace")
+
+    assert failing.call_count == 1
+    assert working.call_count == 1
+
+
+def test_handle_access_policy_server_error_before_permanent_error(requests_mock):
+    """
+    Test that a rejected policy is still retried when a later policy fails permanently.
+    """
+    requests_mock.put("https://test-url/api/parent/access-policy", status_code=500)
+    data = {"policies": [{"path": "parent", "access": {"public": True}}, {"path": "parent/child"}]}
+
+    with pytest.raises(SFAPIServerError):
+        handle_access_policy("https://test-url/api", data, "test-workspace")

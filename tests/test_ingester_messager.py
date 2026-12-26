@@ -1,5 +1,7 @@
+import io
+import json
 import os
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -96,3 +98,31 @@ def test_process_delete(mock_delete_entry, ingester_messager):
     # Assertions
     assert result == []
     mock_delete_entry.assert_called_once_with("https://test-url/api", "test_workspace", "test/path")
+
+
+@pytest.mark.parametrize(
+    "status_code, temporary, permanent",
+    [(200, False, False), (400, False, True), (429, True, False), (500, True, False)],
+)
+def test_consume_retries_server_errors(status_code, temporary, permanent, ingester_messager, requests_mock):
+    """
+    Test that only server errors and rate limiting mark a message for redelivery.
+    """
+    requests_mock.put("https://test-url/api/catalogs/test", status_code=status_code)
+    ingester_messager.s3_client = Mock()
+    ingester_messager.s3_client.get_object.return_value = {"Body": io.BytesIO(b'{"type": "Catalog", "id": "test"}')}
+    change = {
+        "id": "test",
+        "workspace": "test_workspace",
+        "bucket_name": "test-bucket",
+        "source": "source",
+        "target": "target",
+        "added_keys": [],
+        "updated_keys": ["transformed/catalogs/test.json"],
+        "deleted_keys": [],
+    }
+
+    failures = ingester_messager.consume(Mock(data=lambda: json.dumps(change).encode()))
+
+    assert failures.any_temporary() is temporary
+    assert failures.any_permanent() is permanent

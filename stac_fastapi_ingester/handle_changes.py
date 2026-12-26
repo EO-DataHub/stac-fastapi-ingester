@@ -4,8 +4,13 @@ from http import HTTPStatus
 
 import requests
 
-from .errors import InvalidSTACException, MissingParentError, SFAPIConnectionError
+from .errors import InvalidSTACException, MissingParentError, SFAPIConnectionError, SFAPIServerError
 from .logs import log_response, log_response_delete
+
+
+def raise_if_temporary(resp: requests.Response) -> None:
+    if resp.status_code == HTTPStatus.TOO_MANY_REQUESTS or resp.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR:
+        raise SFAPIServerError(f"STAC-FastApi returned {resp.status_code} for {resp.url}, retrying.")
 
 
 def create_or_update_entry(api_url: str, data: dict, workspace: str, catalog_path: str) -> None:
@@ -48,6 +53,7 @@ def create_or_update_entry(api_url: str, data: dict, workspace: str, catalog_pat
                 # in case parent was missing
                 raise MissingParentError()
 
+        raise_if_temporary(resp)
         resp.raise_for_status()
     except requests.ConnectionError as err:
         logging.warning(f"Data: {catalog_path} not created/updated")
@@ -65,6 +71,7 @@ def delete_entry(api_url: str, workspace: str, catalog_path: str) -> None:
             params=query_params,
         )
         log_response_delete(resp, catalog_path, api_url)
+        raise_if_temporary(resp)
         resp.raise_for_status()
     except requests.ConnectionError as err:
         logging.warning(f"Data: {catalog_path} not deleted")
@@ -107,6 +114,7 @@ def update_entry_access_policy(
                 f"{resp.status_code} on url: {api_url}/{path} with inputs "
                 f"{access_policy} with message {resp.content}"
             )
+            raise_if_temporary(resp)
     except requests.ConnectionError as err:
         logging.warning(f"Access Policy: {path} not updated")
         logging.error(err)
@@ -118,6 +126,16 @@ def handle_access_policy(api_url: str, data: dict, workspace: str) -> None:
     # Sort by hierarchy level to ensure that parent catalogs are handled
     # before subcatalogs and collections
     access_policies.sort(key=lambda p: p["path"].count("/"))
-    for policy in access_policies:
-        logging.info("Updating access policy for %s in workspace %s", policy.get("path", ""), workspace)
-        update_entry_access_policy(api_url, policy, workspace)
+    server_error = None
+    try:
+        for policy in access_policies:
+            logging.info("Updating access policy for %s in workspace %s", policy.get("path", ""), workspace)
+            try:
+                update_entry_access_policy(api_url, policy, workspace)
+            except SFAPIServerError as err:
+                # One failing path must not stop the others from being updated
+                server_error = err
+    finally:
+        # Overrides a permanent error from a later policy, so the message is still retried
+        if server_error:
+            raise server_error
